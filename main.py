@@ -29,7 +29,17 @@ domain list.
 import sys
 from os import environ, listdir, makedirs
 
-# Per-N structure cache: N -> (peers, units, full_mask)
+# Lookup tables for domain masks (N <= 8, so masks fit in a byte):
+# population count, smallest/largest value present, and the masks
+# keeping values above/below a bound.
+_POP = [i.bit_count() for i in range(256)]
+_MIN = [(i & -i).bit_length() for i in range(256)]
+_MAX = [i.bit_length() for i in range(256)]
+_KEEP_GT = [~((1 << v) - 1) for v in range(10)]
+_KEEP_LT = [(1 << (v - 1)) - 1 if v else 0 for v in range(10)]
+_STR = [str(v) for v in range(10)]
+
+# Per-N structure cache: N -> (peers, units, cell_units, full_mask)
 _STRUCTURE = {}
 
 
@@ -38,44 +48,62 @@ def structure(n):
     if cached is not None:
         return cached
     peers = []
+    cell_units = []
     for r in range(n):
         for c in range(n):
             cell_peers = [r * n + cc for cc in range(n) if cc != c]
             cell_peers += [rr * n + c for rr in range(n) if rr != r]
             peers.append(cell_peers)
+            cell_units.append((1 << r) | (1 << (n + c)))
     units = [[r * n + c for c in range(n)] for r in range(n)]
     units += [[r * n + c for r in range(n)] for c in range(n)]
-    cached = (peers, units, (1 << n) - 1)
+    cached = (peers, units, cell_units, (1 << n) - 1)
     _STRUCTURE[n] = cached
     return cached
 
 
-def propagate(dom, stack, peers, units, full, succ, pred):
-    """Run all pruning rules to a fixed point. False if contradictory."""
+def propagate(dom, stack, peers, units, cell_units, full, succ, pred):
+    """Run all pruning rules to a fixed point. False if contradictory.
+
+    Only rows/columns whose cells shrank since the last scan are
+    rescanned for hidden singles; other units cannot have gained one.
+    """
+    in_stack = bytearray(len(dom))
+    pending = 0  # bitmask of units to rescan for hidden singles
+    for i in stack:
+        in_stack[i] = 1
+        pending |= cell_units[i]
     while True:
         while stack:
             i = stack.pop()
+            in_stack[i] = 0
             d = dom[i]
             if d == 0:
                 return False
             # i < s  =>  s > min(dom[i])
-            keep = ~((1 << (d & -d).bit_length()) - 1)
+            keep = _KEEP_GT[_MIN[d]]
             for s in succ[i]:
                 nd = dom[s] & keep
                 if nd != dom[s]:
                     if nd == 0:
                         return False
                     dom[s] = nd
-                    stack.append(s)
+                    pending |= cell_units[s]
+                    if not in_stack[s]:
+                        in_stack[s] = 1
+                        stack.append(s)
             # p < i  =>  p < max(dom[i])
-            keep = (1 << (d.bit_length() - 1)) - 1
+            keep = _KEEP_LT[_MAX[d]]
             for p in pred[i]:
                 nd = dom[p] & keep
                 if nd != dom[p]:
                     if nd == 0:
                         return False
                     dom[p] = nd
-                    stack.append(p)
+                    pending |= cell_units[p]
+                    if not in_stack[p]:
+                        in_stack[p] = 1
+                        stack.append(p)
             if d & (d - 1) == 0:  # solved: peers lose this value
                 bit = ~d
                 for p in peers[i]:
@@ -84,10 +112,20 @@ def propagate(dom, stack, peers, units, full, succ, pred):
                         if nd == 0:
                             return False
                         dom[p] = nd
-                        stack.append(p)
-        # Hidden singles: a value possible in exactly one cell of a unit.
-        found = False
-        for unit in units:
+                        pending |= cell_units[p]
+                        if not in_stack[p]:
+                            in_stack[p] = 1
+                            stack.append(p)
+        if not pending:
+            return True
+        # Hidden singles in the units that changed: a value possible
+        # in exactly one cell of the unit is placed there.
+        scan = pending
+        pending = 0
+        while scan:
+            ui = (scan & -scan).bit_length() - 1
+            scan &= scan - 1
+            unit = units[ui]
             once = 0
             twice = 0
             for i in unit:
@@ -104,14 +142,14 @@ def propagate(dom, stack, peers, units, full, succ, pred):
                     if dom[i] & bit:
                         if dom[i] != bit:
                             dom[i] = bit
-                            stack.append(i)
-                            found = True
+                            pending |= cell_units[i]
+                            if not in_stack[i]:
+                                in_stack[i] = 1
+                                stack.append(i)
                         break
-        if not found:
-            return True
 
 
-def search(dom, peers, units, full, succ, pred):
+def search(dom, peers, units, cell_units, full, succ, pred):
     """Backtracking over propagated domains; returns solved dom.
 
     Branching prefers placing a value that fits in only two cells of
@@ -123,7 +161,7 @@ def search(dom, peers, units, full, succ, pred):
     best_size = 99
     best_dom = 0
     for i, d in enumerate(dom):
-        size = d.bit_count()
+        size = _POP[d]
         if 1 < size < best_size:
             best = i
             best_size = size
@@ -151,8 +189,8 @@ def search(dom, peers, units, full, succ, pred):
         for i in cells:
             trial = dom.copy()
             trial[i] = bit
-            if propagate(trial, [i], peers, units, full, succ, pred):
-                solved = search(trial, peers, units, full, succ, pred)
+            if propagate(trial, [i], peers, units, cell_units, full, succ, pred):
+                solved = search(trial, peers, units, cell_units, full, succ, pred)
                 if solved is not None:
                     return solved
         return None
@@ -162,26 +200,22 @@ def search(dom, peers, units, full, succ, pred):
         d ^= bit
         trial = dom.copy()
         trial[best] = bit
-        if propagate(trial, [best], peers, units, full, succ, pred):
-            solved = search(trial, peers, units, full, succ, pred)
+        if propagate(trial, [best], peers, units, cell_units, full, succ, pred):
+            solved = search(trial, peers, units, cell_units, full, succ, pred)
             if solved is not None:
                 return solved
     return None
 
 
 def solve_one(n, grid, cons):
-    peers, units, full = structure(n)
+    peers, units, cell_units, full = structure(n)
     m = n * n
     succ = [[] for _ in range(m)]
     pred = [[] for _ in range(m)]
-    edges = []
-    seen = set()
-    for a, b in cons:
-        if (a, b) not in seen:
-            seen.add((a, b))
-            edges.append((a, b))
-            succ[a].append(b)
-            pred[b].append(a)
+    edges = list(dict.fromkeys(cons))
+    for a, b in edges:
+        succ[a].append(b)
+        pred[b].append(a)
     # Longest inequality chains bound each cell's value range.
     lo = [1] * m
     hi = [n] * m
@@ -202,9 +236,9 @@ def solve_one(n, grid, cons):
         if v:
             mask &= 1 << (v - 1)
         dom.append(mask)
-    if not propagate(dom, list(range(m)), peers, units, full, succ, pred):
+    if not propagate(dom, list(range(m)), peers, units, cell_units, full, succ, pred):
         return None
-    return search(dom, peers, units, full, succ, pred)
+    return search(dom, peers, units, cell_units, full, succ, pred)
 
 
 def solve_batch(data):
@@ -227,7 +261,7 @@ def solve_batch(data):
         sol = solve_one(n, grid, cons)
         for r in range(n):
             base = r * n
-            out.append(" ".join(str(sol[base + c].bit_length())
+            out.append(" ".join(_STR[_MAX[sol[base + c]]]
                                  for c in range(n)))
     return "\n".join(out) + "\n" if out else ""
 
